@@ -77,14 +77,14 @@ public class ConduitGameTests {
         var dependency = net.fabricmc.loader.api.FabricLoader.getInstance()
                 .getModContainer(ConduitsPreventDrowned.ID).orElseThrow().getMetadata().getDependencies()
                 .stream().filter(entry -> entry.getModId().equals("minecraft")).findFirst().orElseThrow();
-        for (String raw : List.of("26.4-snapshot-6", "26.4-snapshot-7", "26.4-snapshot-10",
+        for (String raw : List.of("26.4-snapshot-8", "26.4-snapshot-9", "26.4-snapshot-10",
                 "26.4-pre-1", "26.4-rc-1", "26.4")) {
             var normalized = net.fabricmc.loader.impl.game.minecraft.McVersionLookup.normalizeVersion(raw,
                     net.fabricmc.loader.impl.game.minecraft.McVersionLookup.getRelease(raw));
             h.assertTrue(dependency.matches(net.fabricmc.loader.api.Version.parse(normalized)),
                     "Metadata must accept " + raw + " (" + normalized + ")");
         }
-        for (String raw : List.of("26.3", "26.4-snapshot-1", "26.4-snapshot-5",
+        for (String raw : List.of("26.3", "26.4-snapshot-5", "26.4-snapshot-6", "26.4-snapshot-7",
                 "26.4.1-pre-1", "26.4.1", "26.5-snapshot-1", "26.5", "27.1")) {
             var normalized = net.fabricmc.loader.impl.game.minecraft.McVersionLookup.normalizeVersion(raw,
                     net.fabricmc.loader.impl.game.minecraft.McVersionLookup.getRelease(raw));
@@ -110,7 +110,7 @@ public class ConduitGameTests {
         };
         var server = h.getLevel().getServer();
         var source = server.createCommandSourceStack().withSource(receiver);
-        var dispatcher = server.getCommands().getDispatcher();
+        var commands = server.getCommands();
         var p = player(h);
         var mob = EntityTypes.DROWNED.create(h.getLevel(), EntitySpawnReason.NATURAL);
         var pos = h.absolutePos(new BlockPos(1, 2, 1));
@@ -121,14 +121,15 @@ public class ConduitGameTests {
         try {
             for (int range : new int[] {32, 0, 5, 400}) {
                 Files.writeString(path, "{\"preventDrownedInRange\":" + range + "}");
-                h.assertTrue(dispatcher.execute("conduits_prevent_drowned reload", source) == 1,
+                commands.performPrefixedCommand(source, "/conduits_prevent_drowned reload");
+                h.assertTrue(ConduitsPreventDrowned.CONFIG.range() == range,
                         "Reload should succeed for range " + range);
                 h.assertTrue(SpawnProtection.blocks(h.getLevel(), mob) == (range > 10),
                         "Actual spawn policy must immediately use reloaded range " + range);
             }
             Files.writeString(path, "{broken config");
-            h.assertTrue(dispatcher.execute("conduits_prevent_drowned reload", source) == 0,
-                    "Invalid reload must report failure");
+            commands.performPrefixedCommand(source, "/conduits_prevent_drowned reload");
+            h.assertTrue(messages.getLast().contains("Config reload failed"), "Invalid reload must report failure");
             h.assertTrue(SpawnProtection.blocks(h.getLevel(), mob), "Failed reload keeps previous protection");
             h.assertTrue(Files.readString(path).equals("{broken config"), "Failed command preserves the file");
             h.assertTrue(messages.size() == 5, "Every reload sends exactly one response");
@@ -172,16 +173,51 @@ public class ConduitGameTests {
 
     @GameTest
     public void reloadCommandPermissions(GameTestHelper h) throws Exception {
-        var dispatcher = h.getLevel().getServer().getCommands().getDispatcher();
-        var source = h.getLevel().getServer().createCommandSourceStack().withSuppressedOutput();
-        var node = dispatcher.getRoot().getChild(ConduitsPreventDrowned.ID);
-        h.assertTrue(node != null, "Reload command registered");
-        h.assertFalse(node.canUse(source.withPermission(net.minecraft.server.permissions.LevelBasedPermissionSet.ALL)),
-                "Ordinary players cannot reload");
-        var operator = source.withPermission(net.minecraft.server.permissions.LevelBasedPermissionSet.GAMEMASTER);
-        h.assertTrue(node.canUse(operator), "Permission level 2 can reload");
-        h.assertTrue(dispatcher.execute("conduits_prevent_drowned reload", operator) == 1,
-                "Registered reload command executes successfully");
+        var server = h.getLevel().getServer();
+        var commands = server.getCommands();
+        var levels = List.of(net.minecraft.server.permissions.LevelBasedPermissionSet.ALL,
+                net.minecraft.server.permissions.LevelBasedPermissionSet.MODERATOR,
+                net.minecraft.server.permissions.LevelBasedPermissionSet.GAMEMASTER);
+        var messages = new java.util.ArrayList<String>();
+        var receiver = new net.minecraft.commands.CommandSource() {
+            public void sendSystemMessage(net.minecraft.network.chat.Component message) { messages.add(message.getString()); }
+            public boolean acceptsSuccess() { return true; }
+            public boolean acceptsFailure() { return true; }
+            public boolean shouldInformAdmins() { return false; }
+        };
+        var path = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir()
+                .resolve(ConduitsPreventDrowned.ID + ".json");
+        byte[] original = Files.readAllBytes(path);
+        int initial = ConduitsPreventDrowned.CONFIG.range();
+        int edited = initial == 25 ? 26 : 25;
+        try {
+            Files.writeString(path, "{\"preventDrownedInRange\":" + edited + "}");
+            for (var permissions : levels) {
+                boolean allowed = permissions == net.minecraft.server.permissions.LevelBasedPermissionSet.GAMEMASTER;
+                var player = new ServerPlayer(server, h.getLevel(),
+                        new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "ConduitProbe"),
+                        net.minecraft.server.level.ClientInformation.createDefault()) {
+                    @Override public net.minecraft.server.permissions.PermissionSet permissions() { return permissions; }
+                };
+                var packet = commands.suggestionBox().toPacket(player);
+                var children = net.minecraft.commands.SuggestionBox.fromPacket(packet)
+                        .dumpReport().getAsJsonObject().getAsJsonObject("children");
+                h.assertTrue(children.has(ConduitsPreventDrowned.ID) == allowed,
+                        "Command packet must respect permissions: " + permissions.level());
+                messages.clear();
+                var source = server.createCommandSourceStack().withEntity(player).withSource(receiver)
+                        .withPermission(permissions);
+                commands.performPrefixedCommand(source, "/conduits_prevent_drowned reload");
+                h.assertTrue(ConduitsPreventDrowned.CONFIG.range() == (allowed ? edited : initial),
+                        "Actual reload execution must respect permissions: " + permissions.level());
+                h.assertFalse(messages.isEmpty(), "Server reports command outcome");
+                h.assertTrue(messages.stream().anyMatch(message -> message.startsWith(ConduitsPreventDrowned.PREFIX)) == allowed,
+                        "Only an allowed command may reach the mod's reload handler");
+            }
+        } finally {
+            Files.write(path, original);
+            ConduitsPreventDrowned.CONFIG.reload();
+        }
         h.succeed();
     }
 

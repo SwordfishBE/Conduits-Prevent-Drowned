@@ -77,3 +77,7 @@ tasks.named('processGametestResources') {
     }
 }
 jar { from('LICENSE') { rename { "LICENSE_${project.archives_base_name}" } } }
+
+loom.runs.named('gameTest') {
+    runDir "build/run/gameTest-${project.minecraft_version}"
+}

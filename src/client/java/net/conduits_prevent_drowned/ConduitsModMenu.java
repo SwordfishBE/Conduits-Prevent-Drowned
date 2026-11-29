@@ -43,6 +43,6 @@ public final class ConduitsModMenu implements ModMenuApi {
     static Screen notice(Screen parent, String message) {
         return new AlertScreen(() -> Minecraft.getInstance().setScreenAndShow(parent),
                 Component.literal("Conduits Prevent Drowned"),
-                Component.literal(ConduitsPreventDrowned.PREFIX + message));
+                Component.literal(message));
     }
 }
